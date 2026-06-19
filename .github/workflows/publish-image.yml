@@ -1,29 +1,73 @@
 name: Build and publish image
 
 # Builds the Huub challenge image and publishes it to the repository's
-# container registry (GHCR), tagged with the current year.
+# container registry (GHCR).
+#
+# - push to main / workflow_dispatch with no branch input: builds the default
+#   set.
+# - workflow_dispatch with a `branch` input: builds only that Huub branch,
+#   published under `tag` (or a tag derived from the branch name if omitted).
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      branch:
+        description: "Huub branch to build (empty = build the default set)"
+        required: false
+        default: ""
+      tag:
+        description: "Image tag (empty = derived from the branch name)"
+        required: false
+        default: ""
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: Compute build matrix
+        id: gen
+        env:
+          # Passed via env (not interpolated into the script) to avoid injection.
+          IN_BRANCH: ${{ github.event.inputs.branch }}
+          IN_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$IN_BRANCH" ]; then
+            # On-demand build of a single user-specified branch.
+            tag="$IN_TAG"
+            if [ -z "$tag" ]; then
+              # Derive a Docker-safe tag from the branch (e.g. feat/x -> feat-x).
+              tag="$(printf '%s' "$IN_BRANCH" | tr -c 'a-zA-Z0-9_.-' '-')"
+            fi
+            matrix="$(jq -nc --arg b "$IN_BRANCH" --arg t "$tag" \
+              '{include:[{branch:$b,tag:$t}]}')"
+          else
+            # Default set: submission image (current year) + the develop branch.
+            year="$(date +%Y)"
+            matrix="$(jq -nc --arg y "$year" \
+              '{include:[{branch:"tmp/mznc-2026",tag:$y},{branch:"tmp/mznc2026-diff-logic",tag:"2026-diff"}]}')"
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Resolved matrix: $matrix"
+
   build-and-push:
+    needs: setup
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Determine image tag (current year)
-        id: meta
-        run: echo "year=$(date +%Y)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -39,8 +83,10 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: |
+            branch=${{ matrix.branch }}
           platforms: linux/amd64
           push: true
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.year }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.tag }}
+          cache-from: type=gha,scope=${{ matrix.tag }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.tag }}
